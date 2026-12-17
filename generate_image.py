@@ -233,6 +233,68 @@ def load_config(path):
         return {}
 
 
+def _to_naive_local(value, tz):
+    """Convert an iCal DTSTART/DTEND value to a naive local datetime.
+
+    Returns (datetime, all_day). Date values are all-day events.
+    """
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day), True
+    if value.tzinfo is not None:
+        value = value.astimezone(tz).replace(tzinfo=None)
+    return value, False
+
+
+def parse_calendar_events(ical_data, tz, now=None):
+    """Parse iCal data into upcoming event dicts.
+
+    Each event is {"summary", "dtstart", "dtend", "all_day"} with naive local
+    datetimes. Cancelled events and events that have already finished are
+    dropped (ongoing events are kept), all-day events sort before timed
+    events on the same day.
+    """
+    cal = Calendar.from_ical(ical_data)
+    if now is None:
+        now = datetime.now(tz=tz).replace(tzinfo=None)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_date = today + timedelta(days=90)
+    occurrences = recurring_ical_events.of(cal).between(today, end_date)
+
+    events = []
+    for component in occurrences:
+        if component.name != "VEVENT":
+            continue
+        if str(component.get("STATUS", "")).upper() == "CANCELLED":
+            continue
+        dtstart_prop = component.get("DTSTART")
+        if not dtstart_prop:
+            continue
+        dtstart, all_day = _to_naive_local(dtstart_prop.dt, tz)
+
+        dtend_prop = component.get("DTEND")
+        if dtend_prop:
+            dtend, _ = _to_naive_local(dtend_prop.dt, tz)
+        elif component.get("DURATION") is not None:
+            dtend = dtstart + component.get("DURATION").dt
+        elif all_day:
+            dtend = dtstart + timedelta(days=1)
+        else:
+            dtend = dtstart
+
+        if dtend <= now:
+            continue  # already finished (all-day DTEND is exclusive)
+        events.append({
+            "summary": str(component.get("SUMMARY", "(無題)")),
+            "dtstart": dtstart,
+            "dtend": dtend,
+            "all_day": all_day,
+        })
+
+    events.sort(key=lambda e: (e["dtstart"].date(), not e["all_day"],
+                               e["dtstart"], e["summary"]))
+    return events
+
+
 def get_calendar_events(ical_url, tz, debug=False):
     """Fetch calendar events from an iCal URL, including recurring events."""
     try:
@@ -255,36 +317,10 @@ def get_calendar_events(ical_url, tz, debug=False):
         print("=======================================\n")
 
     try:
-        cal = Calendar.from_ical(ical_data)
+        events = parse_calendar_events(ical_data, tz)
     except Exception as e:
         print(f"Failed to parse iCal data: {e}", file=sys.stderr)
         return []
-
-    today = datetime.now(tz=tz).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
-    end_date = today + timedelta(days=90)
-
-    try:
-        occurrences = recurring_ical_events.of(cal).between(today, end_date)
-    except Exception as e:
-        print(f"Failed to expand recurring events: {e}", file=sys.stderr)
-        return []
-
-    events = []
-    for component in occurrences:
-        if component.name != "VEVENT":
-            continue
-        summary = str(component.get("SUMMARY", "(無題)"))
-        dtstart_prop = component.get("DTSTART")
-        if not dtstart_prop:
-            continue
-        dt = dtstart_prop.dt
-        if isinstance(dt, date) and not isinstance(dt, datetime):
-            dt = datetime(dt.year, dt.month, dt.day)
-        elif dt.tzinfo is not None:
-            dt = dt.astimezone(tz).replace(tzinfo=None)
-        events.append({"summary": summary, "dtstart": dt})
-
-    events.sort(key=lambda e: e["dtstart"])
 
     if debug:
         print(f"Parsed {len(events)} upcoming VEVENT(s) (incl. recurrences):")
@@ -484,7 +520,66 @@ def get_weather(days=3, timezone="Asia/Tokyo"):
         return {"source": "", "days": []}
 
 
-def generate_image(events, weather_data, debug=False):
+
+def _event_line(event, today):
+    """One-line text for an event: relative day, time (or 終日), full title."""
+    dtstart = event["dtstart"]
+    delta = (dtstart.date() - today).days
+    if delta <= 0:
+        day_label = "今日"
+    elif delta == 1:
+        day_label = "明日"
+    elif delta == 2:
+        day_label = "明後日"
+    else:
+        weekday_jp = "月火水木金土日"
+        day_label = f"{dtstart.month}/{dtstart.day}({weekday_jp[dtstart.weekday()]})"
+
+    if event.get("all_day"):
+        line = f"{day_label} 終日 {event['summary']}"
+        # All-day DTEND is exclusive; show the last day for multi-day events.
+        last_day = (event["dtend"] - timedelta(days=1)).date()
+        if last_day > dtstart.date():
+            line += f" 〜{last_day.month}/{last_day.day}"
+    else:
+        line = f"{day_label} {dtstart.hour}:{dtstart.minute:02d} {event['summary']}"
+        if event["dtend"].date() > dtstart.date():
+            line += f" 〜{event['dtend'].month}/{event['dtend'].day}"
+    return line
+
+
+def _wrap_text(draw, text, font, max_width):
+    """Wrap text to max_width, preferring breaks at spaces when they are
+    reasonably far along the line. Titles are kept in full; the caller
+    decides how many lines it can afford."""
+    lines = []
+    current = ""
+    for char in text:
+        if current and draw.textlength(current + char, font=font) > max_width:
+            space = current.rfind(" ")
+            if space > 0 and draw.textlength(current[:space], font=font) > max_width * 0.8:
+                lines.append(current[:space])
+                current = current[space + 1:] + char
+            else:
+                lines.append(current)
+                current = char.lstrip()
+        else:
+            current += char
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _truncate_to_width(draw, text, font, max_width):
+    """Truncate text with an ellipsis so it fits max_width."""
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    while text and draw.textlength(text + "…", font=font) > max_width:
+        text = text[:-1]
+    return text + "…"
+
+
+def generate_image(events, weather_data, debug=False, today=None):
     """Generate a PNG image from calendar events and weather data."""
     width, height = 296, 152
 
@@ -574,66 +669,37 @@ def generate_image(events, weather_data, debug=False):
     if source:
         draw.text((weather_x, height - 16), f"出典：{source}", font=jp_font, fill=black)
 
-    # Left panel: calendar events (up to 5)
+    # Left panel: calendar events. Titles are shown in full (wrapped), so
+    # the limit is a line budget rather than an event count: short events
+    # pack in more, long titles wrap instead of being cut off.
+    if today is None:
+        today = date.today()
     left_x = 4
-    left_y_start = 26  # Aligned with the weather panel
+    max_line_width = 140  # Leave space for the right-side weather panel
+    line_height = 13
+    max_lines = 9
+    max_lines_per_event = 4
+    y_pos = 26  # Aligned with the weather panel
+    lines_used = 0
 
-    # Render upcoming events (up to 5)
-    event_count = 0
-    y_pos = left_y_start
     for event in events:
-        if event_count >= 5:
+        if lines_used >= max_lines:
             break
-
-        dt_start = event.get("dtstart")
-        summary = event.get("summary", "(無題)")
-
-        if dt_start:
-            # Format date
-            date_str = dt_start.strftime("%m/%d")
-            time_str = ""
-            if dt_start.hour != 0 or dt_start.minute != 0:
-                time_str = dt_start.strftime("%H:%M")
-
-            # Build the display line
-            if time_str:
-                line = f"{date_str} {time_str} {summary}"
-            else:
-                line = f"{date_str} {summary}"
-
-            # Word-wrap when line exceeds max width
-            max_line_width = 130  # Leave space for the right-side weather panel
-            wrapped_lines = []
-            current_line = ""
-
-            for char in line:
-                test_line = current_line + char
-                try:
-                    bbox = draw.textbbox((0, 0), test_line, font=jp_font)
-                    if bbox[2] - bbox[0] <= max_line_width:
-                        current_line = test_line
-                    else:
-                        if current_line:
-                            wrapped_lines.append(current_line)
-                        current_line = char
-                except Exception:
-                    current_line += char
-
-            if current_line:
-                wrapped_lines.append(current_line)
-
-            for wrapped_line in wrapped_lines[:2]:  # Up to 2 wrapped lines per event
-                if y_pos > height - 10:
-                    break
-                try:
-                    draw.text((left_x, y_pos), wrapped_line, font=jp_font, fill=black)
-                except Exception:
-                    pass
-                y_pos += 13
-                if y_pos > height - 10:
-                    break
-
-        event_count += 1
+        wrapped = _wrap_text(draw, _event_line(event, today), jp_font, max_line_width)
+        remaining = max_lines - lines_used
+        allowed = min(len(wrapped), max_lines_per_event, remaining)
+        if allowed < len(wrapped):
+            # Show as much as fits, marking the cut with an ellipsis.
+            wrapped = wrapped[:allowed]
+            wrapped[-1] = _truncate_to_width(
+                draw, wrapped[-1] + "…", jp_font, max_line_width)
+        for wrapped_line in wrapped[:allowed]:
+            try:
+                draw.text((left_x, y_pos), wrapped_line, font=jp_font, fill=black)
+            except Exception:
+                pass
+            y_pos += line_height
+            lines_used += 1
 
     # Convert to 1-bit monochrome for e-ink
     img_mono = img.convert("1", dither=Image.Dither.NONE)
@@ -730,7 +796,8 @@ def main():
 
     events = get_calendar_events(ical_url, tz=tz, debug=args.debug)
     weather_data = get_weather(timezone=tz_name)
-    image = generate_image(events, weather_data, debug=args.debug)
+    image = generate_image(events, weather_data, debug=args.debug,
+                           today=datetime.now(tz=tz).date())
 
     if args.debug or args.dry_run:
         image.save("output.png")
