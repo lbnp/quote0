@@ -54,6 +54,22 @@ Priority order: CLI argument → environment variable → interactive prompt.
 
 A debug copy of the generated image is saved as `output.png`.
 
+## Weather source
+
+The 3-day forecast (weather, max/min temperature, precipitation probability)
+comes from the Japan Meteorological Agency (気象庁) forecast JSON for Tokyo
+(東京地方 weather, 東京 temperature point):
+
+- https://www.jma.go.jp/bosai/forecast/data/forecast/130000.json
+
+This is the data file behind the JMA forecast pages, not a documented public
+API, so it may change without notice. If fetching or parsing it fails, the
+script falls back to [Open-Meteo](https://open-meteo.com/). The image credits
+whichever source supplied the data (出典：気象庁 / 出典：Open-Meteo), per the
+[JMA website terms](https://www.jma.go.jp/jma/kishou/info/coment.html)
+(公共データ利用規約 第1.0版). Area codes are the `JMA_*_CODE` constants at the
+top of `generate_image.py`.
+
 ## Parameters
 
 | Parameter | CLI flag | Environment variable |

@@ -30,7 +30,11 @@ python generate_image.py --debug
 
 Priority order for each parameter: CLI arg → environment variable → config.json → interactive prompt.
 
-No build step, test suite, or linter is configured.
+No build step or linter is configured. Tests (stdlib unittest, no extra deps):
+
+```bash
+python -m unittest test_generate_image
+```
 
 ## Dependencies
 
@@ -47,7 +51,7 @@ pip install -r requirements.txt
 1. **`parse_args()`** — argparse CLI; supports `--ical-url`, `--device-id`, `--api-key`, `--timezone` (default: `Asia/Tokyo`), `--config` (default: `config.json`), `--dry-run`, `--debug`
 2. **`load_config(path)`** — loads settings from a JSON config file (`ical_url`, `device_id`, `api_key`, `timezone`); returns empty dict if file is absent
 3. **`get_calendar_events(ical_url, tz, debug=False)`** — fetches and parses iCal from Google Calendar; expands recurring events via `recurring_ical_events`; returns list of `{"summary": str, "dtstart": datetime}` dicts for the next 90 days, sorted by start time
-4. **`get_weather(latitude, longitude, days, timezone)`** — fetches forecast from Open-Meteo API; defaults to Tokyo (35.6762°N, 139.6503°E), 3 days, `Asia/Tokyo`; returns the `daily` dict from the API response
+4. **`get_weather(days, timezone)`** — fetches the 3-day forecast from the JMA (気象庁) forecast JSON for Tokyo (`JMA_*_CODE` constants; not a documented API, may change without notice), falling back to Open-Meteo on any failure; returns `{"source": credit, "days": [{date, label, emoji, max_temp, min_temp, pop}]}`. `parse_jma_forecast()` merges the short-term and weekly blocks keyed by date, since which dates/hours appear depends on the report time (05:00/11:00/17:00 JST)
 5. **`generate_image(events, weather_data, debug=False)`** — renders a `296×152` PIL `Image` split into left (calendar, up to 5 events) and right (weather) panels; converts to 1-bit monochrome without dithering (`Image.Dither.NONE`) for e-ink
 6. **`send_image(device_id, api_key, image, debug=False)`** — base64-encodes the PNG and POSTs to the device API with Bearer auth
 
