@@ -216,5 +216,84 @@ class GetWeatherFallbackTest(unittest.TestCase):
         self.assertEqual(result["days"][2]["pop"], 60)
 
 
+
+ICAL_SAMPLE = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:finished
+DTSTART:20261218T000000Z
+DTEND:20261218T010000Z
+SUMMARY:終わった予定
+END:VEVENT
+BEGIN:VEVENT
+UID:ongoing
+DTSTART:20261218T003000Z
+DTEND:20261218T020000Z
+SUMMARY:進行中の予定
+END:VEVENT
+BEGIN:VEVENT
+UID:cancelled
+DTSTART:20261218T060000Z
+DTEND:20261218T070000Z
+STATUS:CANCELLED
+SUMMARY:キャンセル済み
+END:VEVENT
+BEGIN:VEVENT
+UID:allday
+DTSTART;VALUE=DATE:20261218
+DTEND;VALUE=DATE:20261219
+SUMMARY:野菜到着
+END:VEVENT
+BEGIN:VEVENT
+UID:multiday
+DTSTART;VALUE=DATE:20261219
+DTEND;VALUE=DATE:20261226
+SUMMARY:理人 冬季講習
+END:VEVENT
+BEGIN:VEVENT
+UID:timed
+DTSTART:20261219T110000Z
+DTEND:20261219T113000Z
+SUMMARY:ジュンボイトレ
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+class ParseCalendarEventsTest(unittest.TestCase):
+    def test_filters_and_sorts(self):
+        # 2026-12-18 10:00 JST: 00:00-01:00Z event is finished,
+        # 00:30-02:00Z event (09:30-11:00 JST) is ongoing.
+        now = datetime(2026, 12, 18, 10, 0)
+        events = generate_image.parse_calendar_events(
+            ICAL_SAMPLE.encode(), ZoneInfo("Asia/Tokyo"), now=now)
+        self.assertEqual([e["summary"] for e in events],
+                         ["野菜到着", "進行中の予定", "理人 冬季講習",
+                          "ジュンボイトレ"])
+        self.assertTrue(events[0]["all_day"])
+        self.assertFalse(events[1]["all_day"])
+
+
+class EventLineTest(unittest.TestCase):
+    def test_relative_labels_and_multiday(self):
+        today = date(2026, 12, 18)
+        all_day = {"summary": "野菜到着", "all_day": True,
+                   "dtstart": datetime(2026, 12, 18),
+                   "dtend": datetime(2026, 12, 19)}
+        self.assertEqual(generate_image._event_line(all_day, today),
+                         "今日 終日 野菜到着")
+        multi = {"summary": "理人 冬季講習", "all_day": True,
+                 "dtstart": datetime(2026, 12, 19),
+                 "dtend": datetime(2026, 12, 26)}
+        self.assertEqual(generate_image._event_line(multi, today),
+                         "明日 終日 理人 冬季講習 〜12/25")
+        timed = {"summary": "ジュン眼科", "all_day": False,
+                 "dtstart": datetime(2026, 12, 21, 10, 45),
+                 "dtend": datetime(2026, 12, 21, 11, 15)}
+        self.assertEqual(generate_image._event_line(timed, today),
+                         "12/21(月) 10:45 ジュン眼科")
+
+
 if __name__ == "__main__":
     unittest.main()
